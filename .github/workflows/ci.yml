@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # What a span reports (its file, line and column) comes from rustc, so a new
+  # stable release can change it; a weekly run catches that before the next
+  # unrelated push does.
+  schedule:
+    - cron: "0 6 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Unit tests, the integration test (its proc macro, tests/probe, runs the
+      # library inside real rustc expansions) and the doctests, among them a
+      # standalone doctest that checks doctest text never gets an exact key.
+      - run: cargo test
+
+  msrv:
+    name: test (1.88.0 MSRV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      # 1.88 is the floor: `Span::local_file`, `file`, `line` and `column` are
+      # stable from it. The crate has no dependencies, so the whole suite, not
+      # only the build, runs on the floor.
+      - run: cargo test
+
+  clippy:
+    name: clippy (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      # tests/probe is a package of its own, not a workspace member, so the
+      # step above builds it but does not lint it.
+      - run: cargo clippy --manifest-path tests/probe/Cargo.toml -- -D warnings
+
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      - run: cargo fmt --check --manifest-path tests/probe/Cargo.toml
+
+  doc:
+    name: doc (stable)
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps

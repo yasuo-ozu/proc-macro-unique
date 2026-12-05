@@ -1,0 +1,17 @@
+[package]
+name = "proc-macro-unique"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Numbers for source positions, for proc macros: exact within a crate, with a hash between crates"
+repository = "https://github.com/yasuo-ozu/proc-macro-unique"
+keywords = ["proc-macro", "span", "unique", "id"]
+categories = ["development-tools::procedural-macro-helpers"]
+
+[dependencies]
+
+[dev-dependencies]
+# A proc-macro crate for the integration test in `tests/sites`. It depends on
+# this crate; cargo allows that for a dev-dependency.
+probe = { path = "tests/probe" }

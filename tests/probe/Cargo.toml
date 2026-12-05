@@ -1,0 +1,14 @@
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "Proc macros that turn the numbers of proc-macro-unique into constants, for its tests"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro-unique = { path = "../.." }
