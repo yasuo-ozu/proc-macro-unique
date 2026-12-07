@@ -128,10 +128,11 @@ fn workspace(name: &str, locals: &[&str], files: &[&str]) -> Workspace {
 
 /// A crate of the workspace at `root`, compiled by cargo there: the root
 /// file is relative, and rustc's `--out-dir` is in `root/target`. `CARGO` is
-/// `/bin/sh`, so that [`fake_cargo`] can stand in for `cargo metadata`.
+/// [`stand_in_cargo`], so that [`fake_cargo`] can stand in for
+/// `cargo metadata`.
 fn member(root: &Path) -> CrateInfo {
     CrateInfo {
-        cargo: Some("/bin/sh".into()),
+        cargo: Some(stand_in_cargo(root)),
         rustc_out_dir: Some(root.join("target/debug/deps")),
         root_file: Some("src/lib.rs".into()),
         cargo_home: None,
@@ -150,18 +151,64 @@ fn no_cargo(dir: &Path) -> CrateInfo {
     }
 }
 
-/// Makes `/bin/sh metadata ...`, which [`LocalPackages::load`] runs for a
-/// [`member`] of the workspace at `root`, print `json` and add a line to the
-/// file `runs`. `sh` reads the script `metadata` in the current folder, which
-/// is `root`: the script is read, never executed, so writing it cannot race
-/// with another test that starts a process.
+/// What a [`member`] of the workspace at `root` runs as `cargo`: `/bin/sh`
+/// on Unix, which then reads the script `metadata` in `root` (the first
+/// argument); on Windows, the batch file `cargo.bat` in `root`.
+fn stand_in_cargo(root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        root.join("cargo.bat")
+    } else {
+        let _ = root;
+        "/bin/sh".into()
+    }
+}
+
+/// Makes the `cargo metadata ...` that [`LocalPackages::load`] runs for a
+/// [`member`] of the workspace at `root` print `json` and add a line to the
+/// file `runs`. On Unix, `sh` reads the script `metadata` in the current
+/// folder, which is `root`: the script is read, never executed, so writing it
+/// cannot race with another test that starts a process. On Windows, `cargo.bat`
+/// prints the file `metadata.json`.
 fn fake_cargo(root: &Path, json: &str, runs: &Path) {
-    let script = format!(
-        "echo run >> '{}'\nprintf '%s\\n' '{}'\n",
-        runs.display(),
-        json.replace('\'', "'\\''")
-    );
-    fs::write(root.join("metadata"), script).unwrap();
+    if cfg!(windows) {
+        let json_file = root.join("metadata.json");
+        fs::write(&json_file, json).unwrap();
+        let script = format!(
+            "@echo off\r\necho run>>\"{}\"\r\ntype \"{}\"\r\n",
+            runs.display(),
+            json_file.display()
+        );
+        fs::write(root.join("cargo.bat"), script).unwrap();
+    } else {
+        let script = format!(
+            "echo run >> '{}'\nprintf '%s\\n' '{}'\n",
+            runs.display(),
+            json.replace('\'', "'\\''")
+        );
+        fs::write(root.join("metadata"), script).unwrap();
+    }
+}
+
+/// Makes the `cargo metadata ...` of a [`member`] of the workspace at `root`
+/// fail, as `--frozen` does with no `Cargo.lock`.
+fn failing_cargo(root: &Path) {
+    if cfg!(windows) {
+        let script = "@echo off\r\necho error: no lock file 1>&2\r\nexit /b 101\r\n";
+        fs::write(root.join("cargo.bat"), script).unwrap();
+    } else {
+        let script = "echo 'error: no lock file' >&2\nexit 101\n";
+        fs::write(root.join("metadata"), script).unwrap();
+    }
+}
+
+/// `path`, an absolute path written the Unix way, made absolute on this
+/// platform too: on Windows, on the drive `C:`.
+fn abs(path: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("C:{path}"))
+    } else {
+        PathBuf::from(path)
+    }
 }
 
 /// How many times the fake cargo ran.
@@ -205,9 +252,9 @@ fn key_of(site: &Site, krate: &CrateInfo, packages: Option<&LocalPackages>) -> F
 }
 
 /// The key of the file at `file`, without packages, in `krate`.
-fn hashed_key(file: &str, krate: &CrateInfo) -> FileKey {
+fn hashed_key(file: impl AsRef<Path>, krate: &CrateInfo) -> FileKey {
     let site = Site {
-        local_file: Some(file.into()),
+        local_file: Some(file.as_ref().to_path_buf()),
         // Made up, to show that it is not used.
         file: "remapped".into(),
         line: 1,
@@ -559,7 +606,7 @@ fn workspace_root_needs_cargo_and_a_relative_root_file() {
     let at = Path::new("/w");
     assert_eq!(member(at).workspace_root(), Some(at));
     let absolute = CrateInfo {
-        root_file: Some("/reg/foo-1.0.0/src/lib.rs".into()),
+        root_file: Some(abs("/reg/foo-1.0.0/src/lib.rs")),
         ..member(at)
     };
     assert_eq!(absolute.workspace_root(), None);
@@ -635,11 +682,7 @@ fn load_refuses_failure_and_another_build() {
     let runs_file = ws.dir.path("runs.txt");
     let krate = member(&ws.dir.0);
     // `cargo metadata` fails, as `--frozen` does with no `Cargo.lock`.
-    fs::write(
-        ws.dir.path("metadata"),
-        "echo 'error: no lock file' >&2\nexit 101\n",
-    )
-    .unwrap();
+    failing_cargo(&ws.dir.0);
     assert_eq!(LocalPackages::load(&krate), None);
     // Metadata of a build in another target folder.
     let other = metadata_json(
@@ -725,7 +768,7 @@ fn the_compiling_crate_does_not_matter() {
 /// A crate under cargo in the workspace root `/m/ws`, on a machine whose
 /// cargo home is `/m/home/.cargo`. None of it is on disk.
 fn on_machine(at: &str) -> CrateInfo {
-    let at = Path::new(at);
+    let at = abs(at);
     CrateInfo {
         cargo_home: Some(at.join("home/.cargo")),
         ..member(&at.join("ws"))
@@ -743,8 +786,8 @@ fn hashed_keys_of_known_folders_do_not_depend_on_the_machine() {
         "home/.cargo/git/checkouts/dep-1a2b/abc1234/src/lib.rs",
     ] {
         assert_eq!(
-            hashed_key(&format!("/m1/{rest}"), &one),
-            hashed_key(&format!("/m2/deeper/{rest}"), &two),
+            hashed_key(abs(&format!("/m1/{rest}")), &one),
+            hashed_key(abs(&format!("/m2/deeper/{rest}")), &two),
             "{rest}"
         );
     }
@@ -767,13 +810,15 @@ fn hashed_keys_differ_for_different_files_in_one_build() {
         ..on_machine("/b")
     };
     let dep = CrateInfo {
-        root_file: Some("/b/dep/src/lib.rs".into()),
-        current_dir: Some("/b/dep".into()),
+        root_file: Some(abs("/b/dep/src/lib.rs")),
+        current_dir: Some(abs("/b/dep")),
         ..on_machine("/b")
     };
     let registry = CrateInfo {
-        root_file: Some("/b/home/.cargo/registry/src/index-1/x-1.0.0/src/lib.rs".into()),
-        current_dir: Some("/b/home/.cargo/registry/src/index-1/x-1.0.0".into()),
+        root_file: Some(abs(
+            "/b/home/.cargo/registry/src/index-1/x-1.0.0/src/lib.rs",
+        )),
+        current_dir: Some(abs("/b/home/.cargo/registry/src/index-1/x-1.0.0")),
         ..on_machine("/b")
     };
     let files = [
@@ -792,7 +837,7 @@ fn hashed_keys_differ_for_different_files_in_one_build() {
     for (i, file) in files.iter().enumerate() {
         let mut from = Vec::new();
         for krate in [&member_a, &member_b, &dep, &registry] {
-            from.push(hashed_key(file, krate));
+            from.push(hashed_key(abs(file), krate));
         }
         // One file: the same key in every crate whose current folder makes no
         // difference to it.
@@ -860,7 +905,7 @@ fn relative_paths_are_read_from_the_current_folder() {
     let gen_rs = "foo/gen/out.rs";
     assert_eq!(
         hashed_key(gen_rs, &krate),
-        hashed_key(&ws.dir.path(gen_rs).display().to_string(), &krate)
+        hashed_key(ws.dir.path(gen_rs), &krate)
     );
 }
 

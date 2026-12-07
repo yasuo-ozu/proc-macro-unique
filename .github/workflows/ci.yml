@@ -30,7 +30,8 @@ jobs:
       # Unit tests, the integration test (its proc macro, tests/probe, runs the
       # library inside real rustc expansions) and the doctests, among them a
       # standalone doctest that checks doctest text never gets an exact key.
-      - run: cargo test
+      # --no-fail-fast: a failing test binary must not hide the others.
+      - run: cargo test --no-fail-fast
 
   msrv:
     name: test (1.88.0 MSRV, ${{ matrix.os }})
@@ -46,7 +47,8 @@ jobs:
       # 1.88 is the floor: `Span::local_file`, `file`, `line` and `column` are
       # stable from it. The crate has no dependencies, so the whole suite, not
       # only the build, runs on the floor.
-      - run: cargo test
+      # --no-fail-fast: a failing test binary must not hide the others.
+      - run: cargo test --no-fail-fast
 
   clippy:
     name: clippy (stable)
