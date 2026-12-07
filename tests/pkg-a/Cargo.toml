@@ -1,0 +1,11 @@
+[package]
+name = "pkg-a"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "A second local package for the integration test of proc-macro-unique"
+
+[dependencies]
+probe = { path = "../probe" }

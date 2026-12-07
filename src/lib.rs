@@ -1,343 +1,331 @@
-//! Numbers for source positions, for proc macros.
-//!
-//! Given a [`Span`], this crate gives a number for the place in the source
-//! where the span starts. [`file_id`] finds which file the span is in and
-//! gives a [`FileId`]; that is the step that reads the disk. [`FileId::site`]
-//! then gives the [`SiteId`] of a span in that file from its line and
-//! column, with no disk read. [`site_id`] does both. When a macro's input
-//! can mix files, [`FileId::site_or_lookup`] finds the file again for a span
-//! that is not in this one.
-//!
-//! # The numbers
-//!
-//! A [`SiteId`] has these parts:
-//!
-//! - the file key: for one of the crate's `.rs` files, its position in the
-//!   sorted list of them ([`FileKey::Exact`], see [`FileList`]); for any other
-//!   file, a 64-bit hash of its path ([`FileKey::Hashed`]);
-//! - the line and the column;
-//! - the crate part: a 64-bit hash of the crate's names and version, whether
-//!   it is an integration test or a bench, the doctest it is (if it is one),
-//!   and its file list.
-//!
-//! # What is promised
-//!
-//! Within one compilation of one crate:
-//!
-//! - the same span gives the same number every time, with a cache or without
-//!   one, as long as the crate's files do not change while it compiles;
-//! - spans that start at different places get different numbers: always, if
-//!   both are in the crate's files or in one file; otherwise unless two
-//!   64-bit hashes of file paths clash.
-//!
-//! Between two crates, numbers differ unless their 64-bit crate parts clash.
-//! Two crates that saw different file lists get different crate parts, even
-//! with the same name: cargo does not build a crate again when a file is
-//! added, so two crates that meet may have been built from different lists.
-//!
-//! `None` means the crate cannot give a number it can stand behind. Today
-//! that is a span with no place: no file on disk and an empty file name,
-//! which rust-analyzer's default proc-macro protocol gives for every span.
-//! The macro decides what to do then: for example, fall back to a scheme of
-//! its own and accept clashes in the editor, or emit `compile_error!`. rustc
-//! gives every span a place.
-//!
-//! # What is not promised
-//!
-//! - The same number in two compilations: adding a file moves the positions
-//!   of others.
-//! - Different numbers for calls that share one place. These do:
-//!   - every expansion of one `macro_rules!` body, whose tokens point into
-//!     the body;
-//!   - calls written by another proc macro with `Span::call_site()`, `quote!`
-//!     or parsed text, which get that macro's call site;
-//!   - a file included twice, by `#[path]` or `include!`.
-//!
-//!   A macro that needs a number for each call should take the span of a
-//!   token from its input, which carries the real place of the call, or have
-//!   the numbers passed down to it. Note that when a `macro_rules!` body uses
-//!   one `$t:tt` more than once, rustc keeps the token's own place only for
-//!   the first copy; each later copy gets the place of `$t` in the body.
-//! - Exact places in a standalone doctest. rustc reads it from standard
-//!   input, but its spans name the file it was taken from, with lines counted
-//!   from the start of the doctest. So its text gets a hashed key of the
-//!   doctest's file and line, and the doctest gets a crate part of its own.
-//!   This uses rustdoc's internal variables `UNSTABLE_RUSTDOC_TEST_PATH` and
-//!   `UNSTABLE_RUSTDOC_TEST_LINE`, so it is a best guess. A token that really
-//!   comes from the doctest's file, through that crate's `macro_rules!` say,
-//!   cannot be told apart from doctest text, so it can share a number with
-//!   doctest text at the same line and column. A merged doctest (edition
-//!   2024) is compiled from a temporary file: its numbers are safe, but
-//!   change on every run.
-//! - The same number on every machine for a file outside these folders: the
-//!   crate folder, `OUT_DIR`, the cargo home's `registry/src` and
-//!   `git/checkouts`, and the current folder (the workspace root). Its hash
-//!   holds its absolute path.
-//! - Numbers that are hard to guess. This is not for security.
-//!
-//! # Packing
-//!
-//! [`SiteId::to_u128`] puts the parts in one number, most significant first:
-//!
-//! | bits | part |
-//! |---:|---|
-//! | 2 | tag: 0 for an exact file key, 1 for a hashed one |
-//! | 30 | file: the position, or the low 30 bits of the hash |
-//! | 24 | line |
-//! | 20 | column |
-//! | 52 | the low 52 bits of the crate part |
-//!
-//! It drops bits of the hashes: packed numbers of two crates are equal with a
-//! chance of about 2^-52, and those of two hashed files at the same line and
-//! column about 2^-30. It never cuts an exact part: it panics on a line of
-//! 2^24 or more, a column of 2^20 or more, or a file position of 2^30 or
-//! more, and a panic in a proc macro is a compile error. [`SiteId::to_digits`]
-//! writes the number in a base from 2 to 256.
-//!
-//! # The cache
-//!
-//! No number depends on the cache: it only saves listing the crate's files on
-//! every call. The crate keeps no global state, so the caller keeps a
-//! [`Cache`] where it lasts across macro calls, such as a
-//! [proc-state](https://github.com/yasuo-ozu/proc-state) `Global`:
-//!
-//! ```ignore
-//! use proc_macro::{Span, TokenStream};
-//! use proc_macro_unique::{Cache, file_id};
-//!
-//! const CACHE: proc_state::Global<Cache> = proc_state::new!();
-//!
-//! #[proc_macro_attribute]
-//! pub fn keyed(_: TokenStream, item: TokenStream) -> TokenStream {
-//!     let cache = CACHE.or_insert_with(Cache::new);
-//!     let Some(file) = file_id(Span::call_site(), Some(cache)) else {
-//!         // No place, as under rust-analyzer: no number to stand behind.
-//!         return item;
-//!     };
-//!     let id = file.site(Span::call_site()).unwrap();
-//!     // ... file.site(other_span) for more places in the same file
-//!     item
-//! }
-//! ```
-//!
-//! A plain `static CACHE: Cache = Cache::new();` works too. `None` means no
-//! cache: the same numbers, only slower.
-//!
-//! Needs Rust 1.88, for `Span::local_file`, `line` and `column`.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 extern crate proc_macro;
 
+mod packages;
+mod scan;
+
+pub use packages::{LocalPackages, build_dir_of};
+pub use scan::scan_calls;
+
 use proc_macro::Span;
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// For an `expect` that cannot fail: a [`FileId`] made from a site holds
-/// that site's file.
-const SAME_FILE: &str = "a site is in the file found from it";
+// ---------------------------------------------------------------- two steps
 
-// ---------------------------------------------------------------- with a Span
-
-/// The file `span` starts in. This is the step that lists the crate's files
-/// and looks the path up, or finds both in `cache`. `None` if the span has no
-/// place (see the crate docs).
+/// The [`SiteUnique`] of the place `span` starts at: its file's path and the
+/// place in the file. Reads the span's file, or finds its calls in `cache`;
+/// runs no `cargo metadata` and lists no folder. The same span gives the same
+/// `SiteUnique` every time, with or without `cache`. `None` if the span has
+/// no place (see the crate docs).
 ///
 /// Panics outside a proc macro, as every method of [`Span`] does.
-pub fn file_id(span: Span, cache: Option<&Cache>) -> Option<FileId> {
-    file_id_at(&Site::of(span), &CrateInfo::from_env(), cache)
-}
-
-/// The number of the place `span` starts at: [`file_id`], then
-/// [`FileId::site`]. The same span gives the same number every time, with or
-/// without `cache`. `None` if the span has no place.
-pub fn site_id(span: Span, cache: Option<&Cache>) -> Option<SiteId> {
+pub fn site_unique(span: Span, cache: Option<&Cache>) -> Option<SiteUnique> {
     let site = Site::of(span);
-    let file = file_id_at(&site, &CrateInfo::from_env(), cache)?;
-    Some(file.site_at(&site).expect(SAME_FILE))
-}
-
-/// [`file_id`] for a [`Site`] and a [`CrateInfo`], so tests can call it
-/// without a proc macro.
-pub(crate) fn file_id_at(site: &Site, krate: &CrateInfo, cache: Option<&Cache>) -> Option<FileId> {
-    let out_dir = krate.out_dir.as_deref();
-    match (&krate.manifest_dir, cache) {
-        (Some(root), Some(cache)) => {
-            FileId::new(site, krate, |file| cache.look_up(root, out_dir, file))
-        }
-        (Some(root), None) => FileId::new(site, krate, |file| {
-            look_up(FileList::scan(root, out_dir).ok().as_ref(), file)
-        }),
-        (None, _) => FileId::of_site(site, krate, None),
+    if !site.has_place() {
+        return None;
     }
+    let current_dir = std::env::current_dir().ok();
+    SiteUnique::read(
+        &site,
+        current_dir.as_deref(),
+        doctest_from_env().as_ref(),
+        cache,
+    )
 }
 
-// ---------------------------------------------------------------- files
-
-/// A file of the source: its key and its crate, and the path it was found by,
-/// so [`site`](Self::site) can check that a span is in it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileId {
-    key: FileKey,
-    krate: u64,
-    path: FilePath,
+/// The [`FileUnique`] of the file at `path`, such as the
+/// [`path`](SiteUnique::path) of a [`SiteUnique`]: the path and its key (see
+/// [`FileKey`]), local if the build's local packages are
+/// known and one of them holds the file and lists it, else hashed. For a
+/// file on disk, the first call runs `cargo metadata` and lists the
+/// package's files; with `cache`, that happens once per crate and package,
+/// and each path is looked up once. Without a cache, every call does it all
+/// again. A path gives the same key every time, with or without `cache`, as
+/// long as the packages and their files do not change while the crate
+/// compiles.
+///
+/// Reads rustc's command line, the current folder and the variables cargo
+/// and rustdoc set, so call it in the proc macro that got `path`.
+pub fn file_unique(path: &FilePath, cache: Option<&Cache>) -> FileUnique {
+    file_unique_at(path, &CrateInfo::from_env(), cache)
 }
 
-/// The path a [`FileId`] was found by, as the span gave it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FilePath {
-    /// [`Span::local_file`], when there was one.
+// ---------------------------------------------------------------- sites
+
+/// The file a [`SiteUnique`] is in, as its span names it.
+///
+/// Paths are compared as they are written: symbolic links are not followed,
+/// and `..` is not taken out. So a file that spans reach by two paths gives
+/// two `FilePath`s; one `FilePath` never names two files at one time.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FilePath {
+    /// A file on disk: [`Span::local_file`], made absolute from the current
+    /// folder when it is relative. Path remapping does not change it. In a
+    /// standalone doctest, the file the doctest was taken from.
     Local(PathBuf),
-    /// [`Span::file`], when there was no file on disk.
+    /// Code that is not in a file on disk: [`Span::file`], the name it is
+    /// shown by, as it is.
     Display(String),
 }
 
-/// Which file, within its crate.
+/// Where a span starts in its file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Place {
+    /// The position of the span's start among the file's calls
+    /// ([`scan_calls`]), from 0: the span starts where a macro call can
+    /// start.
+    Index(u32),
+    /// The line and the column, as [`Span`] gives them: the span does not
+    /// start at one of the file's calls, or the file's text was not read (it
+    /// is not a file on disk, it cannot be read, or it is the text of a
+    /// standalone doctest).
+    Position {
+        /// The line, from 1.
+        line: u32,
+        /// The column, from 1, in characters.
+        column: u32,
+    },
+}
+
+/// A place in the source: the path of its file and the place in the file.
+///
+/// Two `SiteUnique`s are equal, and compare and hash, as their paths and places
+/// do, in that order: exactly, with no hash. A `SiteUnique` holds no file
+/// number: [`file_unique`] gives one for its path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SiteUnique {
+    /// The file, as the span names it.
+    pub path: FilePath,
+    /// Where in the file.
+    pub place: Place,
+}
+
+impl SiteUnique {
+    /// The `SiteUnique` of `site`, without a proc macro, for tests: what
+    /// [`site_unique`] gives for a span with this site, in a crate with `krate`'s
+    /// current folder and doctest. Reads the file's text, or finds its calls
+    /// in `cache`. `None` if `site` has no place.
+    #[cfg(test)]
+    pub(crate) fn of_site(
+        site: &Site,
+        krate: &CrateInfo,
+        cache: Option<&Cache>,
+    ) -> Option<SiteUnique> {
+        SiteUnique::read(
+            site,
+            krate.current_dir.as_deref(),
+            krate.doctest.as_ref(),
+            cache,
+        )
+    }
+
+    /// The `SiteUnique` of `site`, or `None` if it has no place. A relative
+    /// path is read from `current_dir`; `doctest` is the standalone doctest
+    /// being compiled, if any (see [`CrateInfo::doctest`]).
+    fn read(
+        site: &Site,
+        current_dir: Option<&Path>,
+        doctest: Option<&(PathBuf, String)>,
+        cache: Option<&Cache>,
+    ) -> Option<SiteUnique> {
+        if !site.has_place() {
+            return None;
+        }
+        let position = Place::Position {
+            line: site.line,
+            column: site.column,
+        };
+        let (path, place) = match &site.local_file {
+            Some(file) => {
+                let file = resolve(current_dir, file);
+                // The line and column of doctest text are not those of its
+                // file, so its file is not read.
+                let place = if doctest_of(&file, current_dir, doctest).is_some() {
+                    position
+                } else {
+                    match cache {
+                        Some(cache) => cache.place(&file, site.line, site.column),
+                        None => place_in(read_calls(&file).as_deref(), site.line, site.column),
+                    }
+                };
+                (FilePath::Local(file), place)
+            }
+            None => (FilePath::Display(site.file.clone()), position),
+        };
+        Some(SiteUnique { path, place })
+    }
+}
+
+/// The place `(line, column)` in a file whose calls are `calls`, or `None`
+/// if its text was not read.
+fn place_in(calls: Option<&[(u32, u32)]>, line: u32, column: u32) -> Place {
+    match calls.and_then(|calls| calls.binary_search(&(line, column)).ok()) {
+        Some(index) => Place::Index(
+            u32::try_from(index).expect("proc-macro-unique: a file has more than 2^32 calls"),
+        ),
+        None => Place::Position { line, column },
+    }
+}
+
+/// The doctest being compiled, `(file, line)`, if the absolute path `file`
+/// is its file: the doctest's file, read from `current_dir` if relative, is
+/// `file`, as it is or with symbolic links followed.
+fn doctest_of<'a>(
+    file: &Path,
+    current_dir: Option<&Path>,
+    doctest: Option<&'a (PathBuf, String)>,
+) -> Option<&'a (PathBuf, String)> {
+    doctest.filter(|(source, _)| same_file_path(file, &resolve(current_dir, source)))
+}
+
+// ---------------------------------------------------------------- file keys
+
+/// Which file, in a short form.
+///
+/// A `.rs` file of one of the build's local packages (the workspace's members
+/// and its path dependencies) gets a local key: the package's number, in the
+/// order `cargo metadata` lists the packages, and the file's position among
+/// the package's `.rs` files. Every other file gets a hashed key. So does
+/// every file when the local packages are not known: when `cargo metadata`
+/// fails, or describes another build, as for crates from a registry or git,
+/// path dependencies outside the workspace folder, doctests, and builds
+/// without cargo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FileKey {
-    /// One of the crate's files: its position in [`FileList`].
-    Exact(u32),
-    /// Any other file (no file on disk, a file that is not the crate's, or
-    /// the text of a standalone doctest): a 64-bit hash. For a file on disk,
-    /// of its path written relative to the first of these folders it is in:
-    /// `OUT_DIR`, the crate folder, the cargo home's `registry/src/<index>`
-    /// or `git/checkouts`, and the current folder; a path in none of them is
+    /// A `.rs` file of one of the build's local packages, with the local
+    /// packages known ([`LocalPackages`]).
+    Local {
+        /// The package's number among the build's local packages.
+        package: u32,
+        /// The file's position in the package's [`FileList`].
+        file: u32,
+    },
+    /// Any other file (no file on disk, a file in no local package or not
+    /// listed in its package, a file of a crate whose local packages are not
+    /// known, or the text of a standalone doctest): a 64-bit hash.
+    ///
+    /// For a file on disk, of its path made absolute and written relative to
+    /// the first of these folders it is in: the cargo home's `registry/src`
+    /// and `git/checkouts`, and the workspace root, if cargo compiles the
+    /// crate there ([`CrateInfo::workspace_root`]). A path in none of them is
     /// hashed whole. For other code, of the name the span gives; for doctest
     /// text, of the doctest's file and line.
     Hashed(u64),
 }
 
-impl FileId {
-    /// The file key.
-    pub fn key(&self) -> FileKey {
-        self.key
+impl FileKey {
+    /// Whether the key is [`FileKey::Local`].
+    pub fn is_local(&self) -> bool {
+        matches!(self, FileKey::Local { .. })
     }
+}
 
-    /// The crate part: [`CrateInfo::hash`] of the crate, with the file list
-    /// the key was looked up in.
-    pub fn krate(&self) -> u64 {
-        self.krate
+/// A file and its number within the build, from [`file_unique`].
+///
+/// Two `FileUnique`s are equal, and compare and hash, as their paths and keys
+/// do, in that order. In one crate, one path gives one key (see
+/// [`file_unique`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileUnique {
+    /// The file, as the span names it.
+    pub path: FilePath,
+    /// Its number within the build: `Local { package, file }` or
+    /// `Hashed(u64)`.
+    pub key: FileKey,
+}
+
+/// [`file_unique`] in a crate with `krate`, so tests can call it without a proc
+/// macro.
+pub(crate) fn file_unique_at(
+    path: &FilePath,
+    krate: &CrateInfo,
+    cache: Option<&Cache>,
+) -> FileUnique {
+    let key = match cache {
+        Some(cache) => key_of(path, krate, |file| cache.local_key(krate, file)),
+        None => key_of(path, krate, |file| {
+            listed_key(&LocalPackages::load(krate)?, file)
+        }),
+    };
+    FileUnique {
+        path: path.clone(),
+        key,
     }
+}
 
-    /// Whether the key is [`FileKey::Exact`].
-    pub fn is_exact(&self) -> bool {
-        matches!(self.key, FileKey::Exact(_))
+/// [`file_unique`] without a proc macro and without `cargo metadata`, for tests:
+/// in a crate with `krate`, a local key if `packages` has a package that
+/// holds the file and lists it, else a hashed one. It lists the package's
+/// files, as [`file_unique`] does without a cache.
+#[cfg(test)]
+pub(crate) fn file_unique_with(
+    path: &FilePath,
+    krate: &CrateInfo,
+    packages: Option<&LocalPackages>,
+) -> FileUnique {
+    FileUnique {
+        path: path.clone(),
+        key: key_of(path, krate, |file| listed_key(packages?, file)),
     }
+}
 
-    /// The number of the place `span` starts at, if `span` is in this file.
-    /// Reads only the span: no disk, no cache.
-    ///
-    /// `None` if `span` is in another file (then ask [`file_id`] for that
-    /// one, or use [`site_or_lookup`](Self::site_or_lookup)), or if it has
-    /// no place (see the crate docs). A span is in this file when its
-    /// [`Span::local_file`] (or, when that is `None`, its [`Span::file`]) is
-    /// the path this `FileId` was made from; a span with no place never is.
-    pub fn site(&self, span: Span) -> Option<SiteId> {
-        self.site_at(&Site::of(span))
-    }
-
-    /// The number of the place `span` starts at, in whatever file it is. If
-    /// `span` is in this file, this is [`site`](Self::site); if not, it calls
-    /// [`file_id`] for `span` (which reads the disk, or `cache`) and gives the
-    /// number in that file. `None` only if the span has no place.
-    ///
-    /// For macros whose input can mix files: a `macro_rules!` written in
-    /// another file can pass in tokens from there.
-    pub fn site_or_lookup(&self, span: Span, cache: Option<&Cache>) -> Option<SiteId> {
-        self.site_or_lookup_at(&Site::of(span), &CrateInfo::from_env(), cache)
-    }
-
-    /// The file of `site`, without a proc macro: an exact key if `files`
-    /// lists it, else a hashed one. The crate part is [`CrateInfo::hash`]
-    /// with `files`. `None` if `site` has no place.
-    pub fn of_site(site: &Site, krate: &CrateInfo, files: Option<&FileList>) -> Option<FileId> {
-        FileId::new(site, krate, |file| look_up(files, file))
-    }
-
-    /// The number of `site`, if `site` is in this file. A site with no place
-    /// is in no file.
-    pub fn site_at(&self, site: &Site) -> Option<SiteId> {
-        let same_file = match &self.path {
-            FilePath::Local(path) => site.local_file.as_ref() == Some(path),
-            FilePath::Display(name) => site.local_file.is_none() && site.file == *name,
-        };
-        same_file.then_some(SiteId {
-            file: self.key,
-            line: site.line,
-            column: site.column,
-            krate: self.krate,
-        })
-    }
-
-    /// The file of `site`, or `None` if it has no place. `look_up` gives the
-    /// position of a path in the crate's file list (if a path is given and
-    /// listed) and the hash of that list.
-    fn new(
-        site: &Site,
-        krate: &CrateInfo,
-        look_up: impl FnOnce(Option<&Path>) -> (Option<u32>, u64),
-    ) -> Option<FileId> {
-        if !site.has_place() {
-            return None;
-        }
-        let local = site.local_file.as_deref().map(|file| krate.resolve(file));
-        // The line and column of doctest text are not those of its file, so
-        // it never gets the file's exact key.
-        let doctest = match (&krate.doctest, &local) {
-            (Some(doctest), Some(local)) if same_file_path(local, &krate.resolve(&doctest.0)) => {
-                Some(doctest)
+/// The key of the file at `path`, in a crate with `krate`. `look_up` gives
+/// the local key of a file on disk, by its absolute path, if it has one.
+fn key_of(
+    path: &FilePath,
+    krate: &CrateInfo,
+    look_up: impl FnOnce(&Path) -> Option<FileKey>,
+) -> FileKey {
+    match path {
+        FilePath::Display(name) => FileKey::Hashed(hash_display_path(name)),
+        FilePath::Local(file) => {
+            match doctest_of(file, krate.current_dir.as_deref(), krate.doctest.as_ref()) {
+                // Doctest text never gets its file's local key.
+                Some((source, line)) => FileKey::Hashed(hash_doctest_text(source, line, krate)),
+                None => {
+                    look_up(file).unwrap_or_else(|| FileKey::Hashed(hash_local_path(file, krate)))
+                }
             }
-            _ => None,
-        };
-        let path_to_look_up = match doctest {
-            Some(_) => None,
-            None => local.as_deref(),
-        };
-        let (position, list_hash) = look_up(path_to_look_up);
-        let key = match (position, doctest, &local) {
-            (Some(position), _, _) => FileKey::Exact(position),
-            (None, Some((source, line)), _) => {
-                FileKey::Hashed(hash_doctest_text(source, line, krate))
-            }
-            (None, None, Some(local)) => FileKey::Hashed(hash_local_path(local, krate)),
-            (None, None, None) => FileKey::Hashed(hash_display_path(&site.file)),
-        };
-        let path = match &site.local_file {
-            Some(file) => FilePath::Local(file.clone()),
-            None => FilePath::Display(site.file.clone()),
-        };
-        Some(FileId {
-            key,
-            krate: krate.hash_with(list_hash),
-            path,
-        })
-    }
-
-    /// [`site_or_lookup`](Self::site_or_lookup) for a [`Site`], so tests can
-    /// call it without a proc macro.
-    pub(crate) fn site_or_lookup_at(
-        &self,
-        site: &Site,
-        krate: &CrateInfo,
-        cache: Option<&Cache>,
-    ) -> Option<SiteId> {
-        match self.site_at(site) {
-            Some(id) => Some(id),
-            None => Some(
-                file_id_at(site, krate, cache)?
-                    .site_at(site)
-                    .expect(SAME_FILE),
-            ),
         }
     }
 }
 
+/// The local key of the file at the absolute path `file`, if one of
+/// `packages` holds it and the file list of that package's folder holds it.
+/// Lists the folder.
+fn listed_key(packages: &LocalPackages, file: &Path) -> Option<FileKey> {
+    local_key(packages, file, |folder| {
+        FileList::scan(folder, Some(packages.build_dir()))
+            .ok()?
+            .position(file)
+    })
+}
+
+/// The local key of the file at the absolute path `file`, if one of
+/// `packages` holds it and `position` finds it in the file list of that
+/// package's folder.
+fn local_key(
+    packages: &LocalPackages,
+    file: &Path,
+    position: impl FnOnce(&Path) -> Option<u32>,
+) -> Option<FileKey> {
+    let (package, folder) = packages.package_of(file)?;
+    Some(FileKey::Local {
+        package,
+        file: position(folder)?,
+    })
+}
+
 /// Whether the absolute paths `a` and `b` name one file: they are equal as
 /// they are, or with symbolic links followed.
-fn same_file_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -356,8 +344,7 @@ fn hash_local_path(path: &Path, krate: &CrateInfo) -> u64 {
 }
 
 /// The hash of code that is not in a file on disk, for a
-/// [`FileKey::Hashed`]: of its display path, which path remapping has already
-/// made the same on every machine, if the build remaps paths.
+/// [`FileKey::Hashed`]: of its display path.
 fn hash_display_path(file: &str) -> u64 {
     let mut hash = Fnv::new();
     hash.field(b"display");
@@ -379,48 +366,48 @@ fn hash_doctest_text(source: &Path, line: &str, krate: &CrateInfo) -> u64 {
 /// known folder, and the path relative to it, with `/` between its parts.
 /// The folders, tried in order:
 ///
-/// - `out_dir`: `OUT_DIR`;
-/// - `manifest_dir`: `CARGO_MANIFEST_DIR`;
-/// - `registry`: the cargo home's `registry/src/<index>/`, so the rest starts
-///   with `<crate>-<version>/`;
+/// - `registry`: the cargo home's `registry/src/`, so the rest starts with
+///   `<index>/<crate>-<version>/`;
 /// - `git`: the cargo home's `git/checkouts/`, so the rest starts with
-///   `<repo>/<rev>/`, whose names come from the repository's address and the
-///   commit;
-/// - `current_dir`: the current folder, which is the workspace root under
-///   cargo.
+///   `<repo>/<rev>/`;
+/// - `workspace`: the workspace root, when cargo compiles the crate there
+///   ([`CrateInfo::workspace_root`]).
 ///
-/// A path under none of them is written whole, with the tag `as_is`: the one
-/// case where the hash depends on the machine. No tag here is `display` or
-/// `doctest`, the first fields of the other hashed keys.
+/// A path under none of them is written whole, with the tag `absolute`. No
+/// tag here is `display` or `doctest`, the first fields of the other hashed
+/// keys.
+///
+/// Every crate of one build sees the same cargo home, and every crate that
+/// has a workspace root has the build's, so within one build two files never
+/// give the same fields.
 fn path_fields(hash: &mut Fnv, path: &Path, krate: &CrateInfo) {
     let home = krate.cargo_home.as_deref();
     let registry = home.map(|home| home.join("registry").join("src"));
     let git = home.map(|home| home.join("git").join("checkouts"));
     let folders = [
-        ("out_dir", krate.out_dir.as_deref(), 0),
-        ("manifest_dir", krate.manifest_dir.as_deref(), 0),
-        // Skip `<index>`, whose name changes with the version of cargo.
-        ("registry", registry.as_deref(), 1),
-        ("git", git.as_deref(), 0),
-        ("current_dir", krate.current_dir.as_deref(), 0),
+        ("registry", registry.as_deref()),
+        ("git", git.as_deref()),
+        ("workspace", krate.workspace_root()),
     ];
-    for (tag, folder, skip) in folders {
+    for (tag, folder) in folders {
         if let Some(folder) = folder
             && let Ok(rest) = path.strip_prefix(folder)
-            && rest.components().count() > skip
+            && rest.components().next().is_some()
         {
-            let parts: Vec<_> = rest
-                .components()
-                .skip(skip)
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect();
+            let mut bytes = Vec::new();
+            for (i, part) in rest.components().enumerate() {
+                if i > 0 {
+                    bytes.push(b'/');
+                }
+                bytes.extend_from_slice(part.as_os_str().as_encoded_bytes());
+            }
             hash.field(tag.as_bytes());
-            hash.field(parts.join("/").as_bytes());
+            hash.field(&bytes);
             return;
         }
     }
-    hash.field(b"as_is");
-    hash.field(path.to_string_lossy().as_bytes());
+    hash.field(b"absolute");
+    hash.field(path.as_os_str().as_encoded_bytes());
 }
 
 /// FNV-1a with 64 bits: small, and the same on every machine and every run.
@@ -438,192 +425,121 @@ impl Fnv {
         }
     }
 
-    /// `bytes`, then the byte 0xFF, which UTF-8 text never holds; so the
-    /// fields ("ab", "c") and ("a", "bc") give different hashes.
+    /// `bytes`, after their length in 8 bytes; so the fields ("ab", "c") and
+    /// ("a", "bc") give different hashes, whatever bytes they hold.
     fn field(&mut self, bytes: &[u8]) {
+        self.bytes(&(bytes.len() as u64).to_le_bytes());
         self.bytes(bytes);
-        self.bytes(&[0xFF]);
     }
-
-    /// A field that may be missing: the byte 0 for `None`, or the byte 1 and
-    /// the field; so `None` and `Some("")` differ.
-    fn option(&mut self, bytes: Option<&[u8]>) {
-        match bytes {
-            None => self.field(&[0]),
-            Some(bytes) => {
-                self.bytes(&[1]);
-                self.field(bytes);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- places
-
-/// The number of a place: its file's key and crate part, its line and
-/// column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SiteId {
-    file: FileKey,
-    line: u32,
-    column: u32,
-    krate: u64,
-}
-
-impl SiteId {
-    /// The file key.
-    pub fn file(&self) -> FileKey {
-        self.file
-    }
-
-    /// The line, from 1.
-    pub fn line(&self) -> u32 {
-        self.line
-    }
-
-    /// The column, from 1.
-    pub fn column(&self) -> u32 {
-        self.column
-    }
-
-    /// The crate part: [`FileId::krate`] of its file.
-    pub fn krate(&self) -> u64 {
-        self.krate
-    }
-
-    /// Whether the file key is [`FileKey::Exact`].
-    pub fn is_exact(&self) -> bool {
-        matches!(self.file, FileKey::Exact(_))
-    }
-
-    /// The parts in one number, the place first. From the most significant
-    /// bit: tag (2 bits: 0 for an exact file key,
-    /// 1 for a hashed one), file (30: the position, or the low bits of the
-    /// hash), line (24), column (20), and the low 52 bits of the crate part.
-    ///
-    /// It loses bits of the hashed parts: it keeps 30 of the 64 bits of a
-    /// hashed file key and 52 of the 64 bits of the crate part. So packed
-    /// numbers of two crates are equal with a chance of about 2^-52, and
-    /// those of two hashed files at the same line and column about 2^-30.
-    ///
-    /// The exact parts it keeps whole: it panics if one does not fit its
-    /// field (a line of 2^24 or more, a column of 2^20 or more, a file
-    /// position of 2^30 or more), rather than give a number that is not
-    /// exact.
-    pub fn to_u128(&self) -> u128 {
-        let (tag, file): (u128, u128) = match self.file {
-            FileKey::Exact(position) => (0, fit(position.into(), 30, "file position")),
-            FileKey::Hashed(hash) => (1, u128::from(hash) & ((1 << 30) - 1)),
-        };
-        let line = fit(self.line.into(), 24, "line");
-        let column = fit(self.column.into(), 20, "column");
-        let krate = u128::from(self.krate) & ((1 << 52) - 1);
-        (tag << 126) | (file << 96) | (line << 72) | (column << 52) | krate
-    }
-
-    /// [`to_u128`](Self::to_u128) in base `radix` (2 to 256), most
-    /// significant digit first, with no leading zeros (`[0]` for zero).
-    ///
-    /// Panics if `radix` is not between 2 and 256, or as `to_u128` does.
-    pub fn to_digits(&self, radix: u32) -> Vec<u8> {
-        assert!(
-            (2..=256).contains(&radix),
-            "proc-macro-unique: radix {radix} is not between 2 and 256"
-        );
-        let radix = u128::from(radix);
-        let mut rest = self.to_u128();
-        let mut digits = Vec::new();
-        loop {
-            // A digit is less than `radix`, so at most 255: it fits a u8.
-            digits.push((rest % radix) as u8);
-            rest /= radix;
-            if rest == 0 {
-                break;
-            }
-        }
-        digits.reverse();
-        digits
-    }
-}
-
-/// `value`, if it is less than 2^`bits`; else panics, naming `what`.
-fn fit(value: u64, bits: u32, what: &str) -> u128 {
-    assert!(
-        value < 1 << bits,
-        "proc-macro-unique: {what} {value} does not fit in {bits} bits"
-    );
-    u128::from(value)
 }
 
 // ---------------------------------------------------------------- the cache
 
-/// What the library caches between calls: the file list of each crate
-/// folder, and the position found for each file path looked up. The caller
-/// keeps it where it lasts across macro calls, such as a
-/// `proc_state::Global<Cache>` or a `static`.
+/// What the library caches between calls: the calls of each file read
+/// ([`scan_calls`]), which [`site_unique`] uses; and, filled only by
+/// [`file_unique`], the build's local packages, the file list of each package,
+/// and the key found for each file path looked up. The caller keeps it where
+/// it lasts across macro calls, such as a `proc_state::Global<Cache>` or a
+/// `static`.
 ///
-/// No number depends on the cache: it only saves work. A list made at
-/// another time gives another crate part if the files changed in between, so
-/// its positions cannot clash with those of another list. A folder is listed
-/// at most once per cache, so the numbers stay the same within one cache. A
-/// folder that cannot be listed counts as one with no files.
+/// No number depends on the cache: it only saves work. A file is read,
+/// `cargo metadata` runs, and a package's files are listed, at most once per
+/// cache, so the numbers stay the same within one cache, and two places in
+/// one file never share an index. A file that cannot be read counts as one
+/// with no list of calls, and a package folder that cannot be listed as one
+/// with no files.
 #[derive(Debug, Default)]
 pub struct Cache {
-    /// For each crate folder and `OUT_DIR`: the file list and the paths
-    /// looked up in it.
-    folders: Mutex<BTreeMap<(PathBuf, Option<PathBuf>), Folder>>,
+    /// For each file read, by its path made absolute: its calls, or `None`
+    /// if it could not be read.
+    // A plain list of `(line, column)`, as `scan_calls` gives it, not a type.
+    #[allow(clippy::type_complexity)]
+    calls: Mutex<BTreeMap<PathBuf, Option<Vec<(u32, u32)>>>>,
+    /// For each build, by what [`LocalPackages::load`] reads: its local
+    /// packages, their file lists, and the paths looked up.
+    builds: Mutex<BTreeMap<BuildQuery, Build>>,
 }
 
-/// A crate folder, in a [`Cache`].
+/// What [`LocalPackages::load`] reads of a [`CrateInfo`]: `CARGO`, the
+/// workspace root and rustc's `--out-dir`.
+type BuildQuery = (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>);
+
+/// A build, in a [`Cache`].
 #[derive(Debug)]
-struct Folder {
-    /// Made once, when the folder is first asked for.
-    files: FileList,
-    /// Each path looked up, made absolute, and its position in `files`, or
-    /// `None`; so a path is followed through its symbolic links only once.
-    found: BTreeMap<PathBuf, Option<u32>>,
+struct Build {
+    /// Loaded once, when the build is first asked for; `None` if they are not
+    /// known.
+    packages: Option<LocalPackages>,
+    /// The file list of each package folder, made when first asked for.
+    lists: BTreeMap<PathBuf, FileList>,
+    /// Each path looked up, made absolute, and its local key, or `None`; so
+    /// a path is followed through its symbolic links only once.
+    found: BTreeMap<PathBuf, Option<FileKey>>,
 }
 
 impl Cache {
     /// An empty cache. `const`, so it can be a `static`.
     pub const fn new() -> Cache {
         Cache {
-            folders: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(BTreeMap::new()),
+            builds: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// The position of `file` (if one is given and listed) in the file list
-    /// of `root`, and the hash of that list. Lists `root` only the first time
-    /// it is asked for with this `out_dir`.
-    fn look_up(
-        &self,
-        root: &Path,
-        out_dir: Option<&Path>,
-        file: Option<&Path>,
-    ) -> (Option<u32>, u64) {
-        // The lock is held while listing, so two threads never both list one
-        // folder.
-        let mut folders = lock(&self.folders);
-        let key = (root.to_path_buf(), out_dir.map(Path::to_path_buf));
-        let folder = folders.entry(key).or_insert_with(|| Folder {
-            files: FileList::scan(root, out_dir)
-                .unwrap_or_else(|_| FileList::from_paths(root.to_path_buf(), Vec::new())),
+    /// The place `(line, column)` in the file at the absolute path `file`,
+    /// whose calls are read the first time it is asked for.
+    fn place(&self, file: &Path, line: u32, column: u32) -> Place {
+        // The lock is held while reading, so two threads never both read one
+        // file, which could give two lists.
+        let mut calls = lock(&self.calls);
+        if !calls.contains_key(file) {
+            calls.insert(file.to_path_buf(), read_calls(file));
+        }
+        place_in(calls[file].as_deref(), line, column)
+    }
+
+    /// The local key of the file at the absolute path `file`, in the build
+    /// that compiles `krate`, if it has one. Loads the build's local packages
+    /// and lists a package's files only the first time they are asked for.
+    fn local_key(&self, krate: &CrateInfo, file: &Path) -> Option<FileKey> {
+        // The lock is held while loading and listing, so two threads never
+        // both run `cargo metadata` or list one folder.
+        let mut builds = lock(&self.builds);
+        let query = (
+            krate.cargo.clone(),
+            krate.workspace_root().map(Path::to_path_buf),
+            krate.rustc_out_dir.as_deref().map(|dir| krate.resolve(dir)),
+        );
+        let build = builds.entry(query).or_insert_with(|| Build {
+            packages: LocalPackages::load(krate),
+            lists: BTreeMap::new(),
             found: BTreeMap::new(),
         });
-        let list_hash = folder.files.hash;
-        let Some(file) = file else {
-            return (None, list_hash);
-        };
-        let position = match folder.found.get(file) {
-            Some(&position) => position,
-            None => {
-                let position = folder.files.position(file);
-                folder.found.insert(file.to_path_buf(), position);
-                position
-            }
-        };
-        (position, list_hash)
+        if let Some(&key) = build.found.get(file) {
+            return key;
+        }
+        let key = build.packages.as_ref().and_then(|packages| {
+            local_key(packages, file, |folder| {
+                build
+                    .lists
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| {
+                        FileList::scan(folder, Some(packages.build_dir())).unwrap_or_else(|_| {
+                            FileList::from_paths(folder.to_path_buf(), Vec::new())
+                        })
+                    })
+                    .position(file)
+            })
+        });
+        build.found.insert(file.to_path_buf(), key);
+        key
     }
+}
+
+/// The calls of the file at `file`, or `None` if it cannot be read as text.
+fn read_calls(file: &Path) -> Option<Vec<(u32, u32)>> {
+    let text = fs::read_to_string(file).ok()?;
+    Some(scan_calls(&text))
 }
 
 /// Locks `mutex`. A poisoned lock is used as it is: no code here panics
@@ -650,7 +566,7 @@ pub struct Site {
     pub file: String,
     /// [`Span::line`], from 1.
     pub line: u32,
-    /// [`Span::column`], from 1.
+    /// [`Span::column`], from 1, in characters.
     pub column: u32,
 }
 
@@ -681,116 +597,177 @@ fn to_u32(value: usize, what: &str) -> u32 {
         .unwrap_or_else(|_| panic!("proc-macro-unique: {what} {value} does not fit in 32 bits"))
 }
 
-/// The crate being compiled, from the variables cargo and rustdoc set for
-/// it, and the folders that paths are written relative to before they are
-/// hashed.
+/// What the compiling process says about the crate and its build: the
+/// variables cargo and rustdoc set, rustc's command line, and the current
+/// folder. [`site_unique`] reads only the current folder and the doctest;
+/// [`file_unique`] reads all of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrateInfo {
-    /// `CARGO_MANIFEST_DIR`, where [`FileList::scan`] starts.
-    pub manifest_dir: Option<PathBuf>,
-    /// `OUT_DIR`, for a crate with a build script.
-    pub out_dir: Option<PathBuf>,
+    /// `CARGO`: the cargo that runs the build, which sets it for rustc.
+    pub cargo: Option<PathBuf>,
+    /// rustc's `--out-dir`, from its command line.
+    pub rustc_out_dir: Option<PathBuf>,
+    /// The crate's root file, as rustc's command line names it: its one
+    /// argument that is not an option or an option's value and ends in
+    /// `.rs`. `None` if there is not exactly one, as when rustc reads the
+    /// crate from standard input.
+    pub root_file: Option<PathBuf>,
     /// The cargo home, which holds the source of dependencies from a registry
     /// or from git: `CARGO_HOME`, else `.cargo` in the home folder (`HOME`,
     /// or `USERPROFILE` on Windows).
     pub cargo_home: Option<PathBuf>,
     /// The current folder, which a relative path is read from. Under cargo it
-    /// is the workspace root.
+    /// is the workspace root for a package under it, else the package's
+    /// folder.
     pub current_dir: Option<PathBuf>,
-    /// `CARGO_CRATE_NAME`.
-    pub name: String,
-    /// `CARGO_PKG_NAME`.
-    pub package: String,
-    /// `CARGO_PKG_VERSION`.
-    pub version: String,
-    /// `CARGO_BIN_NAME`, for a binary or an example.
-    pub bin: Option<String>,
-    /// Whether `CARGO_TARGET_TMPDIR` is set. Cargo sets it only for an
-    /// integration test or a bench, so this tells such a crate apart from the
-    /// library with the same name.
-    pub target_tmpdir_set: bool,
     /// For a standalone doctest: the file it was taken from and its line, from
     /// `UNSTABLE_RUSTDOC_TEST_PATH` and `UNSTABLE_RUSTDOC_TEST_LINE`. These
     /// are rustdoc's own names, not a stable interface, so this is a best
-    /// guess. A file on disk that is this file gets a hashed key of the
-    /// doctest's file and line, never an exact one: the line and column of
-    /// doctest text count from the start of the doctest.
+    /// guess. A file on disk that is this file is not read, so its places
+    /// are lines and columns, and it gets a hashed key of the doctest's file
+    /// and line, never a local one: the line and column of doctest text
+    /// count from the start of the doctest.
     pub doctest: Option<(PathBuf, String)>,
 }
 
 impl CrateInfo {
-    /// Reads the variables and the current folder; a missing or empty
-    /// variable is empty, `None` or `false`.
+    /// Reads the variables, rustc's command line and the current folder; a
+    /// missing or empty variable is `None`.
     pub fn from_env() -> CrateInfo {
-        let text = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let path = |name: &str| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let home = path("HOME").or_else(|| path("USERPROFILE"));
+        let home = env_path("HOME").or_else(|| env_path("USERPROFILE"));
+        let (rustc_out_dir, root_file) = read_rustc_args(std::env::args_os().skip(1));
         CrateInfo {
-            manifest_dir: path("CARGO_MANIFEST_DIR"),
-            out_dir: path("OUT_DIR"),
-            cargo_home: path("CARGO_HOME").or_else(|| home.map(|home| home.join(".cargo"))),
+            cargo: env_path("CARGO"),
+            rustc_out_dir,
+            root_file,
+            cargo_home: env_path("CARGO_HOME").or_else(|| home.map(|home| home.join(".cargo"))),
             current_dir: std::env::current_dir().ok(),
-            name: text("CARGO_CRATE_NAME").unwrap_or_default(),
-            package: text("CARGO_PKG_NAME").unwrap_or_default(),
-            version: text("CARGO_PKG_VERSION").unwrap_or_default(),
-            bin: text("CARGO_BIN_NAME"),
-            target_tmpdir_set: path("CARGO_TARGET_TMPDIR").is_some(),
-            doctest: path("UNSTABLE_RUSTDOC_TEST_PATH").map(|source| {
-                let line = text("UNSTABLE_RUSTDOC_TEST_LINE").unwrap_or_default();
-                (source, line)
-            }),
+            doctest: doctest_from_env(),
         }
     }
 
-    /// The crate part: a 64-bit hash of the names, the version, the binary,
-    /// whether it is an integration test or bench, the doctest, and the paths
-    /// in `files` (`None` counts as a list with no files). The folders do not
-    /// go in, except that the doctest's file is written relative to them as
-    /// a hashed file key is. Two crates that see different file lists get
-    /// different crate parts.
-    pub fn hash(&self, files: Option<&FileList>) -> u64 {
-        self.hash_with(list_hash(files))
-    }
-
-    /// [`hash`](Self::hash), given the hash of the file list.
-    fn hash_with(&self, list_hash: u64) -> u64 {
-        let mut hash = Fnv::new();
-        // Always 8 bytes, so it needs no separator.
-        hash.bytes(&list_hash.to_le_bytes());
-        hash.field(self.name.as_bytes());
-        hash.field(self.package.as_bytes());
-        hash.field(self.version.as_bytes());
-        hash.option(self.bin.as_deref().map(str::as_bytes));
-        hash.field(&[u8::from(self.target_tmpdir_set)]);
-        match &self.doctest {
-            None => hash.field(&[0]),
-            Some((source, line)) => {
-                hash.bytes(&[1]);
-                hash.field(line.as_bytes());
-                path_fields(&mut hash, &self.resolve(source), self);
-            }
+    /// The workspace root of the build, if cargo compiles the crate there:
+    /// the current folder, when `CARGO` is set and the crate's root file is a
+    /// relative path. Cargo gives rustc a relative path only for a package
+    /// under the workspace root, and then runs rustc in the workspace root;
+    /// a package from a registry or git, or a path dependency outside the
+    /// workspace folder, it compiles in the package's folder, from an
+    /// absolute path.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        match (&self.cargo, &self.root_file, &self.current_dir) {
+            (Some(_), Some(root_file), Some(dir)) if root_file.is_relative() => Some(dir),
+            _ => None,
         }
-        hash.0
     }
 
     /// `path`, read from [`current_dir`](Self::current_dir) if it is
     /// relative.
     fn resolve(&self, path: &Path) -> PathBuf {
-        match &self.current_dir {
-            Some(dir) if path.is_relative() => dir.join(path),
-            _ => path.to_path_buf(),
-        }
+        resolve(self.current_dir.as_deref(), path)
     }
 }
 
-/// The crate's `.rs` files: every `.rs` file under the crate folder
-/// (`CARGO_MANIFEST_DIR`), as paths relative to it with `/` between parts,
-/// sorted by bytes. [`scan`](Self::scan) says which folders it skips. A
-/// file's position in this list is its exact file key.
+/// `path`, read from `dir` if it is relative and `dir` is known.
+fn resolve(dir: Option<&Path>, path: &Path) -> PathBuf {
+    match dir {
+        Some(dir) if path.is_relative() => dir.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The variable `name` as a path; `None` if it is missing or empty.
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// [`CrateInfo::doctest`], from the variables.
+fn doctest_from_env() -> Option<(PathBuf, String)> {
+    env_path("UNSTABLE_RUSTDOC_TEST_PATH").map(|source| {
+        let line = std::env::var("UNSTABLE_RUSTDOC_TEST_LINE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        (source, line)
+    })
+}
+
+/// rustc's options that take their value as the next argument when they are
+/// written alone, as `--out-dir DIR`.
+const TAKES_VALUE: &[&str] = &[
+    "-A",
+    "-C",
+    "-D",
+    "-F",
+    "-L",
+    "-W",
+    "-Z",
+    "-l",
+    "-o",
+    "--allow",
+    "--cap-lints",
+    "--cfg",
+    "--check-cfg",
+    "--codegen",
+    "--color",
+    "--crate-name",
+    "--crate-type",
+    "--deny",
+    "--diagnostic-width",
+    "--edition",
+    "--emit",
+    "--env-set",
+    "--error-format",
+    "--explain",
+    "--extern",
+    "--forbid",
+    "--force-warn",
+    "--json",
+    "--out-dir",
+    "--print",
+    "--remap-path-prefix",
+    "--remap-path-scope",
+    "--sysroot",
+    "--target",
+    "--warn",
+];
+
+/// rustc's `--out-dir` and the crate's root file (see
+/// [`CrateInfo::root_file`]), from rustc's arguments without the program's
+/// name. Under a wrapper such as clippy-driver, the first argument is
+/// rustc's path, which does not end in `.rs`.
+pub(crate) fn read_rustc_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut out_dir = None;
+    let mut root_files = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str();
+        if text == Some("--out-dir") {
+            out_dir = args.next().map(PathBuf::from);
+        } else if let Some(dir) = text.and_then(|text| text.strip_prefix("--out-dir=")) {
+            out_dir = Some(PathBuf::from(dir));
+        } else if text.is_some_and(|text| TAKES_VALUE.contains(&text)) {
+            args.next();
+        } else if !arg.as_encoded_bytes().starts_with(b"-")
+            && Path::new(&arg).extension() == Some(OsStr::new("rs"))
+        {
+            root_files.push(PathBuf::from(arg));
+        }
+    }
+    let root_file = match root_files.len() {
+        1 => root_files.pop(),
+        _ => None,
+    };
+    (out_dir, root_file)
+}
+
+/// The `.rs` files of a package: every `.rs` file under the package's folder,
+/// as paths relative to it with `/` between parts, sorted by bytes.
+/// [`scan`](Self::scan) says which folders it skips. A file's position in
+/// this list is the `file` of its [`FileKey::Local`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileList {
     root: PathBuf,
@@ -800,25 +777,22 @@ pub struct FileList {
     /// sorted by path, with the lowest position when two files are one. A
     /// file whose links cannot be followed is left out.
     real: Vec<(PathBuf, u32)>,
-    /// [`hash_paths`] of `paths`, for the crate part.
-    hash: u64,
 }
 
 impl FileList {
     /// Lists the `.rs` files under `root`. It skips build folders (`target`
     /// right below `root`, any folder that holds a `CACHEDIR.TAG` file, and
-    /// the folder right below `root` that holds `out_dir`, the crate's
-    /// `OUT_DIR`), folders whose name starts with `.`, and folders with a
-    /// `Cargo.toml` of their own.
+    /// the folder right below `root` that holds `build_dir`), folders whose
+    /// name starts with `.`, and folders with a `Cargo.toml` of their own.
     ///
     /// Fails only if `root` itself cannot be read. Below it, a folder that
     /// cannot be read, a name that is not UTF-8, and a symbolic link to a
     /// folder are skipped; a file there is not listed, so it gets a hashed
     /// key (unless a link leads to a listed file).
-    pub fn scan(root: &Path, out_dir: Option<&Path>) -> io::Result<FileList> {
-        // The name of the folder right below `root` that holds `OUT_DIR`.
-        let build = out_dir
-            .and_then(|out_dir| out_dir.strip_prefix(root).ok())
+    pub fn scan(root: &Path, build_dir: Option<&Path>) -> io::Result<FileList> {
+        // The name of the folder right below `root` that holds `build_dir`.
+        let build = build_dir
+            .and_then(|dir| dir.strip_prefix(root).ok())
             .and_then(|inside| inside.components().next())
             .map(|first| first.as_os_str().to_os_string());
         let mut paths = Vec::new();
@@ -843,13 +817,7 @@ impl FileList {
         // By path, then position; then keep the first of each path.
         real.sort();
         real.dedup_by(|later, earlier| later.0 == earlier.0);
-        let hash = hash_paths(&paths);
-        FileList {
-            root,
-            paths,
-            real,
-            hash,
-        }
+        FileList { root, paths, real }
     }
 
     /// The position of `file` in the list, if it is one of the files, with
@@ -866,37 +834,14 @@ impl FileList {
     }
 }
 
-/// A hash of a sorted list of relative paths, for the crate part.
-fn hash_paths(paths: &[String]) -> u64 {
-    let mut hash = Fnv::new();
-    for path in paths {
-        hash.field(path.as_bytes());
-    }
-    hash.0
-}
-
-/// The hash of the paths in `files`; `None` counts as a list with no files.
-fn list_hash(files: Option<&FileList>) -> u64 {
-    files.map_or_else(|| hash_paths(&[]), |files| files.hash)
-}
-
-/// The position of `file` in `files` (if both are given and the file is
-/// listed), and [`list_hash`] of `files`.
-fn look_up(files: Option<&FileList>, file: Option<&Path>) -> (Option<u32>, u64) {
-    let position = match (files, file) {
-        (Some(files), Some(file)) => files.position(file),
-        _ => None,
-    };
-    (position, list_hash(files))
-}
-
 /// Adds the `.rs` files under `dir` to `paths`, as `prefix/name`; `prefix`
 /// is empty for the root. `build` is the name of the folder right below the
-/// root that holds `OUT_DIR`. Fails only if `dir` itself cannot be read.
+/// root that holds the build folder. Fails only if `dir` itself cannot be
+/// read.
 fn walk(
     dir: &Path,
     prefix: &str,
-    build: Option<&std::ffi::OsStr>,
+    build: Option<&OsStr>,
     paths: &mut Vec<String>,
 ) -> io::Result<()> {
     let at_root = prefix.is_empty();
@@ -942,19 +887,26 @@ fn walk(
 ///
 /// A standalone doctest: rustc reads it from standard input, but its spans
 /// name this file, with lines counted from the start of the doctest. Its
-/// places must not get this file's exact key.
+/// places must not get this file's local key.
+///
+/// `probe::site!` packs the file key and the place as the probe's `pack`
+/// does: the top bit is 1 for a hashed file key, the next one is 1 for a
+/// line and column.
 ///
 /// ```rust,standalone_crate
-/// assert!(!probe::exact!());
-/// // Tag 1: a hashed file key.
-/// assert_eq!(probe::site!() >> 126, 1);
+/// assert!(!probe::local!());
+/// // File tag 1: a hashed file key. Place tag 1: a line and column, since
+/// // the doctest's file is not read.
+/// assert_eq!(probe::site!() >> 126, 0b11);
 /// ```
 ///
-/// A merged doctest: rustdoc writes it to a file of its own, which is not one
-/// of the crate's files.
+/// A merged doctest: rustdoc writes it to a file of its own, which is in no
+/// local package. That file is read, so its places are indices.
 ///
 /// ```
-/// assert!(!probe::exact!());
+/// assert!(!probe::local!());
+/// // File tag 1, place tag 0: an index.
+/// assert_eq!(probe::site!() >> 126, 0b10);
 /// ```
 #[cfg(doctest)]
 pub struct Doctests;

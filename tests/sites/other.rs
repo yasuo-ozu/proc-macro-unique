@@ -4,8 +4,8 @@ pub fn same_place() -> u128 {
     probe::site!()
 }
 
-pub fn exact() -> bool {
-    probe::exact!()
+pub fn local() -> bool {
+    probe::local!()
 }
 
 /// Calls the probe macro `$name` at one place in this file, wherever this

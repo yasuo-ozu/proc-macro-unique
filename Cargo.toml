@@ -1,17 +1,22 @@
 [package]
 name = "proc-macro-unique"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Numbers for source positions, for proc macros: exact within a crate, with a hash between crates"
+description = "Numbers for source positions, for proc macros: small numbers for the files of a cargo build's local packages, a hash for other files"
 repository = "https://github.com/yasuo-ozu/proc-macro-unique"
 keywords = ["proc-macro", "span", "unique", "id"]
 categories = ["development-tools::procedural-macro-helpers"]
 
 [dependencies]
+# Reads `cargo metadata`, to learn the build's local packages.
+cargo_metadata = "0.23"
 
 [dev-dependencies]
 # A proc-macro crate for the integration test in `tests/sites`. It depends on
 # this crate; cargo allows that for a dev-dependency.
 probe = { path = "tests/probe" }
+# A second local package for the same test: a `macro_rules!` written there is
+# expanded in both crates.
+pkg-a = { path = "tests/pkg-a" }
