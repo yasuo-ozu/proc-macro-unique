@@ -15,8 +15,14 @@ env:
 
 jobs:
   test:
-    name: test (stable)
-    runs-on: ubuntu-latest
+    name: test (stable, ${{ matrix.os }})
+    # Paths, file lists and what spans report differ between platforms
+    # (separators, case, line endings), so the suite runs on each.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,8 +33,12 @@ jobs:
       - run: cargo test
 
   msrv:
-    name: test (1.88.0 MSRV)
-    runs-on: ubuntu-latest
+    name: test (1.88.0 MSRV, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -48,9 +58,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
-      # tests/probe is a package of its own, not a workspace member, so the
-      # step above builds it but does not lint it.
+      # tests/probe and tests/pkg-a are packages of their own, not workspace
+      # members, so the step above builds them but does not lint them.
       - run: cargo clippy --manifest-path tests/probe/Cargo.toml -- -D warnings
+      - run: cargo clippy --manifest-path tests/pkg-a/Cargo.toml -- -D warnings
 
   fmt:
     name: rustfmt
@@ -62,6 +73,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --check
       - run: cargo fmt --check --manifest-path tests/probe/Cargo.toml
+      - run: cargo fmt --check --manifest-path tests/pkg-a/Cargo.toml
 
   doc:
     name: doc (stable)
